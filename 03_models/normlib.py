@@ -235,3 +235,36 @@ class FCNormative:
         if self.use_mind:
             yhat = yhat + (M - X @ self.Bm) * (self.b if slope is None else slope)
         return Y, yhat, (Y - yhat) / self.sd
+
+
+# ---------- dùng trong Aim 2: normative fit lại trong mỗi outer training fold ----------
+def fold_features(fc_e, mind_e, age, sex, fd, batch, train_cn, inner_k=5, seed=0, **kw):
+    """Đặc trưng cạnh cho MỌI subject khi chỉ được học trên CN của outer train (train_cn: chỉ số).
+
+    Trả (Y, M, Z), mỗi cái n × E float32:
+      Y = FC Fisher z sau ComBat, M = MIND sau ComBat (ComBat học trên train_cn, giữ tuổi/giới)
+      Z = residual chuẩn hóa. CN trong train_cn nhận z out-of-fold (cross-fit inner_k fold trong train_cn) để
+          phân phối z của CN train giống CN test; mọi subject khác (bệnh trong train, mọi subject test)
+          nhận z từ model học trên toàn bộ train_cn.
+    Không dùng nhãn của subject ngoài train_cn; không dùng dữ liệu test."""
+    from sklearn.model_selection import KFold, StratifiedKFold
+    a = lambda idx: (fc_e[idx], mind_e[idx], age[idx], sex[idx], fd[idx], batch[idx])  # noqa: E731
+    allidx = np.arange(len(fc_e))
+    full = FCNormative(kw.pop("atlas"), seed=seed, **kw)
+    atlas_phi = full.phi
+    full.fit(*a(train_cn))
+    Y, yhat, Z = full.predict(*a(allidx))
+    M = full.harmonize(fc_e, mind_e, age, sex, batch)[1] if full.use_mind else None
+    try:
+        sp = list(StratifiedKFold(inner_k, shuffle=True, random_state=seed).split(train_cn, batch[train_cn]))
+    except ValueError:
+        sp = list(KFold(inner_k, shuffle=True, random_state=seed).split(train_cn))
+    for tr, te in sp:
+        m = FCNormative.__new__(FCNormative)
+        m.__dict__.update({k: v for k, v in full.__dict__.items() if k in
+                           ("kappa", "alpha", "use_mind", "combat", "inner_folds", "seed")})
+        m.phi = atlas_phi
+        m.fit(*a(train_cn[tr]))
+        Z[train_cn[te]] = m.predict(*a(train_cn[te]))[2]
+    f32 = lambda x: None if x is None else x.astype(np.float32)  # noqa: E731
+    return f32(Y), f32(M), f32(Z)
