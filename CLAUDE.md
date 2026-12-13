@@ -6,6 +6,7 @@ Người dùng viết tiếng Việt, trả lời bằng tiếng Việt.
 ## Đọc trước khi làm gì
 - **`PROJECT_SUMMARY.md`**: mục tiêu, quyết định đã chốt (mục 3), trạng thái, sự cố, "Việc tiếp theo". Quyết định đã chốt thì không bàn lại trừ khi người dùng hỏi.
 - `config/paths.sh`: mọi đường dẫn, Docker image, giới hạn tài nguyên. Script nào cũng `source` file này.
+- Model (Aim 1–2): `source config/model_env.sh && $MODEL_PY 03_models/...` (conda riêng, không cài vào Python hệ thống). Dataset: `02_features/05_build_dataset.py`.
 - Dữ liệu và output ở `$WORK=/home/thupnm/thupnm-wp/adni_work` (ngoài repo): `bids/`, `freesurfer/`, `derivatives/`, `work/`, `logs/`, `qc/`, `selection/`, `tables/`.
 
 ## Quy tắc bắt buộc
