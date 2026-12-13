@@ -46,8 +46,8 @@ def main():
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--min-batch", type=int, default=20)
-    ap.add_argument("--batch-by", choices=["protocol", "protocol_phase"], default="protocol",
-                    help="protocol (đã chốt 2026-12-09) hoặc protocol × phase (độ dài bản chụp khác nhau)")
+    ap.add_argument("--batch-by", choices=["protocol", "protocol_phase"], default="protocol_phase",
+                    help="protocol_phase (chốt 2026-12-13: độ dài bản chụp khác theo phase) hoặc chỉ protocol")
     ap.add_argument("--kappa", default="cv")
     ap.add_argument("--no-combat", action="store_true")
     a = ap.parse_args()
