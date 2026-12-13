@@ -192,8 +192,8 @@ Lưu ý cho giai đoạn feature: code MIND (github.com/isebenius/MIND) mới đ
 
 Việc tiếp theo (cập nhật 2026-12-11; preprocess CN dự kiến xong ~24–25/12, features tự tính theo):
 A. Trong lúc chờ CN:
-  1. Ma trận khoảng cách giữa 200 parcel (Euclid giữa tâm parcel, MNI): tính 1 lần cho atlas (biến của Aim 1).
-  2. Script gom dữ liệu: FC/MIND/ALFF + `qc/qc_final.tsv` → 1 file dataset theo bộ lọc (pass_all, …).
+  1. ✅ (2026-12-13) Ma trận khoảng cách: `02_features/04_atlas_distance.py` → `features/atlas/` (distance.npy 200×200 mm, centroids.tsv, same_network/same_hemi/network_pair.npy cho biến cặp mạng). Tâm parcel từ bảng CBIG `Schaefer2018_200Parcels_7Networks_order_FSLMNI152_2mm.Centroid_RAS.csv` (số nguyên mm, `atlases/schaefer_mni/`), tên/thứ tự khớp 200/200 với parcels.tsv. Khoảng cách 7.5–165 mm (trung vị 82); FC trung bình ~ khoảng cách r = −0.37.
+  2. ✅ (2026-12-13) `02_features/05_build_dataset.py --name <tên> --query "<cờ>" --groups cn,mci,ad` → `$WORK/datasets/<tên>/` (subjects.tsv + fc/mind.npy n×200×200, alff/reho.npy n×200, meta.json ghi query, số theo nhóm, git commit, mtime qc_final). Bảng QC là nguồn duy nhất chọn subject; đổi tiêu chí = chạy lại với query khác. Script kiểm tra NaN FC khớp n_missing_parcels, MIND không NaN. Lúc tạo: `main` (pass_all) = 559 (CN 120, MCI 349, AD 90); thử query dự phòng thiếu ≤ 2 parcel = 580. Chạy lại 03_qc_final.py trước khi gom.
   3. Code normative model (Aim 1): Ridge/MLP theo cạnh, cross-fitting 5 fold, residual chuẩn hóa, ComBat (protocol) fit trong fold; chạy thử trên CN đã có để gỡ lỗi.
   4. OASIS (validation ngoài): đăng ký/tải sớm vì mất thời gian. Hỏi khoinguyen: đợt AD/MCI bổ sung (350 RID), sub-6264, sub-10042/10244.
 B. Khi CN xong: chạy lại 05c + 03_qc_final; chốt ngưỡng Euler + xem bằng mắt (sub-6746 trước); kiểm tra tỉ lệ thiếu parcel ở CN → quyết định fallback; chốt mẫu, flowchart, Table 1; kiểm tra batch effect FC/MIND theo protocol trước/sau ComBat.
