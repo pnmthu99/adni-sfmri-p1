@@ -26,7 +26,7 @@ cat > "$BIDS_DIR/dataset_description.json" <<'EOF'
     "Name": "ADNI rs-fMRI baseline (CN/MCI/AD merged)",
     "BIDSVersion": "1.9.0",
     "DatasetType": "raw",
-    "GeneratedBy": [{"Name": "dcm2bids"}, {"Name": "fmri-thesispp1/01_merge_bids.sh"}]
+    "GeneratedBy": [{"Name": "dcm2bids"}, {"Name": "01_merge_bids.sh"}]
 }
 EOF
 fi

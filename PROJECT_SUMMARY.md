@@ -3,7 +3,7 @@
 Cập nhật: 2026-11-25. File này dùng để bắt đầu phiên Claude mới trên máy trạm mà không phải giải thích lại.
 Khi mở phiên mới, nói: "Đọc PROJECT_SUMMARY.md rồi tiếp tục từ mục Việc tiếp theo."
 
-Thư mục code: `/home/thupnm/thupnm-wp/fmri-thesispp1` (git). Mọi đường dẫn, image và giới hạn tài nguyên nằm ở `config/paths.sh`.
+Thư mục code: repo này (git). Mọi đường dẫn, image và giới hạn tài nguyên nằm ở `config/paths.sh`.
 Dữ liệu: `$WORK=/home/thupnm/thupnm-wp/adni_work` gồm `raw/` (tarball giải nén theo nhóm), `bids/` (BIDS gộp các nhóm), `tables/` (bảng query/ADNI), `freesurfer/`, `derivatives/`, `work/`, `logs/`, `license.txt`.
 Thư mục cũ `thupnm-wp/bids` và `thupnm-wp/fmriprep` (ds002748) thuộc project khác, không dùng.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Xem nhanh tiến độ toàn dự án, không cần vào tmux.
-# Cách dùng:  bash ~/thupnm-wp/fmri-thesispp1/status.sh
+# Cách dùng:  bash status.sh   (chạy trong thư mục repo)
 source "$(dirname "$(readlink -f "$0")")/config/paths.sh"
 
 echo "===== $(date '+%F %T') ====="

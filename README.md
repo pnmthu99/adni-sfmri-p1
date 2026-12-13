@@ -1,1 +1,1 @@
-# fmri-thesispp1
+# ADNI rs-fMRI: preprocessing and features
