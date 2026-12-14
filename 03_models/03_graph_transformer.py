@@ -101,8 +101,10 @@ class FoldData:
         return out
 
 
-def forward(arch, model, norm, data, idx, variant, k_nn=20, record=False, drop=None):
-    """Trả (logits, gate B×N×N hoặc None)."""
+def forward(arch, model, norm, data, idx, variant, k_nn=20, record=False, drop=None, drop_inputs=False):
+    """Trả (logits, gate B×N×N hoặc None). drop (B×N×N bool): cặp node bị xóa khỏi attention; drop_inputs=True
+    xóa luôn cạnh đó ở mọi đầu vào (kênh bias, z của gate, giá trị trong hàng FC/MIND của node) — thay bằng 0 =
+    trung bình train của kênh đã chuẩn hóa (z = 0: đúng kỳ vọng normative)."""
     if arch != "gt":
         chans = gl.BASE_SETS[variant]
         if arch == "bnc":
@@ -112,9 +114,15 @@ def forward(arch, model, norm, data, idx, variant, k_nn=20, record=False, drop=N
             return model(node), None
         return model(node, gl.knn_adj(data.D["Y"][idx], k_nn)), None
     use_mind, bias_ch, gsrc = gl.VARIANTS[variant]
-    parts = [data.node[idx], data.D["Y"][idx]] + ([data.D["M"][idx]] if use_mind else [])
-    ebias = torch.stack([data.D[c][idx] for c in bias_ch], -1)
+    D = {c: data.D[c][idx] for c in set(bias_ch) | {"Y"} | ({"M"} if use_mind else set())}
     z = zmap(norm, data, idx, gsrc)
+    if drop is not None and drop_inputs:
+        D = {c: v.masked_fill(drop, 0.0) for c, v in D.items()}
+        z = None if z is None else z.masked_fill(drop, 0.0)
+    parts = [data.node[idx]]
+    if getattr(model, "node_rows", True):
+        parts += [D["Y"]] + ([D["M"]] if use_mind else [])
+    ebias = torch.stack([D[c] for c in bias_ch], -1)
     return model(torch.cat(parts, -1), ebias, z, record, drop)
 
 
@@ -130,8 +138,11 @@ def zmap(norm, data, idx, gsrc):
 def build_model(arch, variant, ncls, a):
     if arch == "gt":
         use_mind, bias_ch, gsrc = gl.VARIANTS[variant]
-        return gl.GraphTransformer(2 + gl.N * (2 if use_mind else 1), len(bias_ch), gsrc is not None, ncls,
-                                   a.d, a.heads, a.layers, a.dropout)
+        rows = a.gt_node == "rows"
+        m = gl.GraphTransformer(2 + (gl.N * (2 if use_mind else 1) if rows else 0), len(bias_ch), gsrc is not None,
+                                ncls, a.d, a.heads, a.layers, a.dropout)
+        m.node_rows = rows       # "local": node chỉ có mALFF/ReHo, thông tin cạnh buộc đi qua bias/gate/attention
+        return m
     chans = gl.BASE_SETS[variant]
     if arch == "gcn":
         return gl.DenseGCN(2 + gl.N * len(chans), ncls, a.d, 2, a.dropout)
@@ -256,13 +267,13 @@ def train_model(arch, variant, data, fit, yfit, va, yva, ncls, cn_train, a, dev,
 
 
 @torch.no_grad()
-def predict(arch, model, norm, data, idx, variant, k_nn=20, record=False, drop=None, bs=64):
+def predict(arch, model, norm, data, idx, variant, k_nn=20, record=False, drop=None, bs=64, drop_inputs=False):
     """Trả (logits, gate, attention); gate/attention (trung bình head, và lớp cho attention) chỉ khi record và
     arch = gt."""
     outs, gates, attns = [], [], []
     for i in range(0, len(idx), bs):
         lo, gm = forward(arch, model, norm, data, idx[i:i + bs], variant, k_nn, record,
-                         None if drop is None else drop[i:i + bs])
+                         None if drop is None else drop[i:i + bs], drop_inputs)
         outs.append(lo)
         if record and arch == "gt":
             attns.append(model.attn_mean())
@@ -284,10 +295,12 @@ def topk_drop(imp, frac, data):
     return data.dense_t(m) > 0
 
 
-def faithfulness(model, norm, data, te_t, yte, classes, variant, gates, attn, zabs, seed):
-    """Bỏ top-k% cặp node khỏi attention (mọi lớp, mọi head) theo từng nguồn độ quan trọng, đo lại hiệu năng.
-    Nguồn: gate (nếu có), attention, |z| Aim 1/NormNet, ngẫu nhiên. Nguồn nào làm hiệu năng tụt mạnh nhất ở
-    cùng k thì chỉ đúng cạnh mô hình thật sự dùng."""
+def faithfulness(model, norm, data, te_t, yte, classes, variant, gates, attn, zabs, seed, modes=("full", "attn")):
+    """Xóa top-k% cặp node theo từng nguồn độ quan trọng, đo lại hiệu năng. Nguồn: gate (nếu có), attention,
+    |z| Aim 1/NormNet, ngẫu nhiên. Nguồn nào làm hiệu năng tụt mạnh nhất ở cùng k thì chỉ đúng cạnh mô hình thật
+    sự dùng. mode 'attn': chỉ chặn đường attention (mọi lớp, head) — gỡ lỗi 2026-12-14: gần như không đổi dự
+    đoán vì hàng FC/MIND trong đặc trưng node vẫn mang thông tin cạnh; mode 'full': chặn attention VÀ xóa cạnh ở
+    mọi đầu vào (bias, z, hàng FC/MIND của node) — phép thử chính."""
     idx = torch.as_tensor(te_t, device=te_t.device if torch.is_tensor(te_t) else "cuda")
     base = predict("gt", model, norm, data, idx, variant)[0].softmax(-1).cpu().numpy()
     p_true0 = base[np.arange(len(yte)), yte]
@@ -296,16 +309,18 @@ def faithfulness(model, norm, data, te_t, yte, classes, variant, gates, attn, za
     if gates is not None:
         srcs["gate"] = gates
     rows = []
-    for frac in FRACS:
-        for name, imp in srcs.items():
-            prob = predict("gt", model, norm, data, idx, variant, drop=topk_drop(imp, frac, data))[0]
-            prob = prob.softmax(-1).cpu().numpy()
-            m = cv.metrics(yte, prob, classes)
-            rows.append({"source": name, "frac": frac, "balanced_accuracy": m["balanced_accuracy"],
-                         "auc": m["auc"], "p_true_drop": float((p_true0 - prob[np.arange(len(yte)), yte]).mean())})
-    m0 = cv.metrics(yte, base, classes)
-    rows.append({"source": "none", "frac": 0.0, "balanced_accuracy": m0["balanced_accuracy"], "auc": m0["auc"],
-                 "p_true_drop": 0.0})
+    for mode in modes:
+        for frac in FRACS:
+            for name, imp in srcs.items():
+                prob = predict("gt", model, norm, data, idx, variant, drop=topk_drop(imp, frac, data),
+                               drop_inputs=(mode == "full"))[0].softmax(-1).cpu().numpy()
+                m = cv.metrics(yte, prob, classes)
+                rows.append({"mode": mode, "source": name, "frac": frac, "balanced_accuracy": m["balanced_accuracy"],
+                             "auc": m["auc"],
+                             "p_true_drop": float((p_true0 - prob[np.arange(len(yte)), yte]).mean())})
+        m0 = cv.metrics(yte, base, classes)
+        rows.append({"mode": mode, "source": "none", "frac": 0.0, "balanced_accuracy": m0["balanced_accuracy"],
+                     "auc": m0["auc"], "p_true_drop": 0.0})
     return rows
 
 
@@ -337,6 +352,8 @@ def main():
     ap.add_argument("--norm-warmup", type=int, default=300)
     ap.add_argument("--norm-lambda", type=float, default=1.0)
     ap.add_argument("--norm-l2", type=float, default=1e-2)
+    ap.add_argument("--gt-node", choices=["rows", "local"], default="rows",
+                    help="đặc trưng node GT: rows = mALFF/ReHo + hàng FC/MIND; local = chỉ mALFF/ReHo")
     ap.add_argument("--tune", action="store_true", help="chọn hyperparameter bằng inner CV (lưới GRIDS)")
     ap.add_argument("--inner", type=int, default=3)
     ap.add_argument("--grid", default="", help='JSON ghi đè lưới, ví dụ {"gt": {"d": [64], "lr": [1e-3]}}')

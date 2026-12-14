@@ -10,8 +10,9 @@ Ba câu hỏi (luận điểm "gate diễn giải tốt hơn attention", PROJECT
   2. Khớp độ lệch: cạnh có gate/attention cao có phải cạnh lệch chuẩn nhiều (|z|) không?
      → Spearman(bản đồ, |z| cùng lớp) mỗi fold; và bản đồ phân biệt (lớp bệnh nặng nhất − lớp nhẹ nhất)
        so với hiệu |z| tương ứng.
-  3. Faithfulness: bỏ top-k% cặp node khỏi attention theo gate / attention / |z| / ngẫu nhiên (faithfulness.tsv,
-     cần chạy với --faithfulness) → trung bình qua fold; AOPC = trung bình độ tụt xác suất lớp thật qua các k.
+  3. Faithfulness: xóa top-k% cặp node theo gate / attention / |z| / ngẫu nhiên (faithfulness.tsv, cần chạy với
+     --faithfulness; mode full = xóa cả ở đầu vào, attn = chỉ chặn attention) → trung bình qua fold; AOPC =
+     trung bình độ tụt xác suất lớp thật qua các k.
 Bản đồ xét: gate_<lớp>, attn_<lớp>, và bản đồ phân biệt diff = <lớp cuối> − <lớp đầu> (ví dụ AD − CN).
 Đầu ra $WORK/results/aim2/<run>/eval/: stability.tsv, alignment.tsv, faithfulness_summary.tsv
 """
@@ -94,15 +95,19 @@ def main():
     ff = run / "faithfulness.tsv"
     if ff.exists():
         f = pd.read_csv(ff, sep="\t")
-        fs = (f[f.source != "none"].groupby(["task", "set", "source", "frac"])
+        if "mode" not in f:
+            f["mode"] = "attn"
+        fs = (f[f.source != "none"].groupby(["mode", "task", "set", "source", "frac"])
               [["balanced_accuracy", "auc", "p_true_drop"]].mean().reset_index())
-        base = f[f.source == "none"].groupby(["task", "set"])[["balanced_accuracy", "auc"]].mean()
-        aopc = fs.groupby(["task", "set", "source"]).p_true_drop.mean().rename("aopc").reset_index()
-        fs = fs.merge(aopc, on=["task", "set", "source"])
+        base = f[(f.source == "none") & (f["mode"] == f["mode"].iloc[0])].groupby(["task", "set"])[
+            ["balanced_accuracy", "auc"]].mean()
+        aopc = fs.groupby(["mode", "task", "set", "source"]).p_true_drop.mean().rename("aopc").reset_index()
+        fs = fs.merge(aopc, on=["mode", "task", "set", "source"])
         fs.to_csv(ev / "faithfulness_summary.tsv", sep="\t", index=False, float_format="%.4f")
         with pd.option_context("display.width", 200, "display.max_rows", 200):
             print("\n== Faithfulness: AOPC (độ tụt xác suất lớp thật, trung bình các k; lớn hơn = chỉ đúng hơn) ==")
-            print(aopc.pivot_table(index=["task", "set"], columns="source", values="aopc").round(4).to_string())
+            print(aopc.pivot_table(index=["mode", "task", "set"], columns="source", values="aopc").round(4)
+                  .to_string())
             print("\nHiệu năng gốc (không xóa):")
             print(base.round(3).to_string())
     print(f"\n→ {ev}")
