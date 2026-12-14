@@ -140,24 +140,7 @@ def main():
         pd.DataFrame(rows).to_csv(out / "metrics_fold.tsv", sep="\t", index=False, float_format="%.4f")
         pd.DataFrame(preds).to_csv(out / "predictions.tsv", sep="\t", index=False, float_format="%.5g")
 
-    # tổng hợp: trung bình ± SD qua fold, và metric trên dự đoán gộp mọi fold (mỗi repeat)
-    df = pd.DataFrame(rows)
-    pr = pd.DataFrame(preds)
-    summ = []
-    for (task, fs, model), d in df.groupby(["task", "set", "model"]):
-        classes = cv.TASKS[task]
-        pooled = []
-        for r, p in pr[(pr.task == task) & (pr.set == fs) & (pr.model == model)].groupby("repeat"):
-            pooled.append(cv.metrics(p.y.to_numpy(), p[[f"score_{c}" for c in classes]].to_numpy(), classes))
-        row = {"task": task, "set": fs, "model": model, "n_folds": len(d)}
-        for mname in ["balanced_accuracy", "auc", "macro_f1", "sensitivity", "specificity"]:
-            if mname in d:
-                row[f"{mname}_mean"] = d[mname].mean()
-                row[f"{mname}_sd"] = d[mname].std()
-                v = [p[mname] for p in pooled if mname in p]
-                row[f"{mname}_pooled"] = np.mean(v) if v else np.nan
-        summ.append(row)
-    sm = pd.DataFrame(summ)
+    sm = cv.summarize(rows, preds)
     sm.to_csv(out / "metrics_summary.tsv", sep="\t", index=False, float_format="%.4f")
     with pd.option_context("display.width", 200, "display.max_columns", 20):
         print(sm[["task", "set", "model", "balanced_accuracy_mean", "balanced_accuracy_sd", "auc_mean"]]

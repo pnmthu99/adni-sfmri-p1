@@ -67,3 +67,22 @@ def metrics(y, prob, classes):
         m["auc"] = float(np.mean(aucs)) if len(aucs) == len(classes) else np.nan
         m["confusion"] = json.dumps(confusion_matrix(y, pred, labels=list(range(len(classes)))).tolist())
     return m
+
+
+def summarize(rows, preds):
+    """Tổng hợp theo (task, set, model): trung bình ± SD qua fold và metric trên dự đoán gộp mọi fold (mỗi
+    repeat, rồi trung bình các repeat)."""
+    df, pr = pd.DataFrame(rows), pd.DataFrame(preds)
+    out = []
+    for (task, fs, model), d in df.groupby(["task", "set", "model"]):
+        classes = TASKS[task]
+        pooled = [metrics(p.y.to_numpy(), p[[f"score_{c}" for c in classes]].to_numpy(), classes)
+                  for _, p in pr[(pr.task == task) & (pr.set == fs) & (pr.model == model)].groupby("repeat")]
+        row = {"task": task, "set": fs, "model": model, "n_folds": len(d)}
+        for m in ["balanced_accuracy", "auc", "macro_f1", "sensitivity", "specificity"]:
+            if m in d:
+                row[f"{m}_mean"], row[f"{m}_sd"] = d[m].mean(), d[m].std()
+                v = [p[m] for p in pooled if m in p]
+                row[f"{m}_pooled"] = np.mean(v) if v else np.nan
+        out.append(row)
+    return pd.DataFrame(out)
