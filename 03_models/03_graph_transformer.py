@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Aim 2 – Graph Transformer (edge-biased / deviation-gated) và baseline graph (GCN, GAT, BrainNetCNN), gtlib.py;
+"""Aim 2 – Graph Transformer (edge-biased / deviation-gated) và baseline graph (GCN, GAT, BrainNetCNN, BNT), gtlib.py;
 nested CV dùng chung bộ chia với baseline cổ điển.
 
 Cách dùng:
   source config/model_env.sh && $MODEL_PY 03_models/03_graph_transformer.py --dataset main --out gt_debug \\
-      [--tasks cn_mci,mci_ad,cn_ad,cn_mci_ad] [--archs gt,gcn,gat,bnc] [--variants ...] [--faithfulness] \\
+      [--tasks cn_mci,mci_ad,cn_ad,cn_mci_ad] [--archs gt,gcn,gat,bnc,bnt] [--variants ...] [--faithfulness] \\
       [--outer 5 --repeats 1 --seed 0] [--d 64 --layers 3 --heads 4 --dropout 0.2 --lr 1e-3 --epochs 300]
 
 Mỗi outer fold (cvlib.make_splits, cùng seed/outer/min-batch → cùng bộ chia với 02_baselines.py):
@@ -19,7 +19,7 @@ Mỗi outer fold (cvlib.make_splits, cùng seed/outer/min-batch → cùng bộ c
 Đầu ra $WORK/results/aim2/<out>/: predictions.tsv, metrics_fold.tsv, metrics_summary.tsv, splits.tsv,
 config.json, train_log.tsv, faithfulness.tsv (--faithfulness), maps/r<r>_f<k>_<task>_<biến thể>.npz (gate và attention lớp cuối, trung bình theo
 lớp thật trên subject test, kèm |z| trung bình, vector cạnh tam giác trên — dùng cho Aim 3 / 04_gate_eval.py).
-Biến thể: gt → gl.VARIANTS (fc, fc_mind, z_bias, z_gate, z_gate_net); gcn/gat/bnc → gl.BASE_SETS (fc, fc_mind,
+Biến thể: gt → gl.VARIANTS (fc, fc_mind, z_bias, z_gate, z_gate_net); gcn/gat/bnc/bnt → gl.BASE_SETS (fc, fc_mind,
 fc_mind_z). Cột `model` trong kết quả = kiến trúc, `set` = biến thể.
 """
 import argparse
@@ -107,6 +107,8 @@ def forward(arch, model, norm, data, idx, variant, k_nn=20, record=False, drop=N
         if arch == "bnc":
             return model(torch.stack([data.D[c][idx] for c in chans], 1)), None
         node = torch.cat([data.node[idx]] + [data.D[c][idx] for c in chans], -1)
+        if arch == "bnt":
+            return model(node), None
         return model(node, gl.knn_adj(data.D["Y"][idx], k_nn)), None
     use_mind, bias_ch, gsrc = gl.VARIANTS[variant]
     parts = [data.node[idx], data.D["Y"][idx]] + ([data.D["M"][idx]] if use_mind else [])
@@ -136,6 +138,8 @@ def build_model(arch, variant, ncls, a):
         return gl.DenseGAT(2 + gl.N * len(chans), ncls, a.d, a.heads, 2, a.dropout)
     if arch == "bnc":
         return gl.BrainNetCNN(len(chans), ncls)
+    if arch == "bnt":
+        return gl.BNT(2 + gl.N * len(chans), ncls)
     raise ValueError(arch)
 
 
@@ -262,7 +266,7 @@ def main():
     ap.add_argument("--dataset", default="main")
     ap.add_argument("--out", default="gt_debug")
     ap.add_argument("--tasks", default=",".join(cv.TASKS))
-    ap.add_argument("--archs", default="gt", help="gt,gcn,gat,bnc")
+    ap.add_argument("--archs", default="gt", help="gt,gcn,gat,bnc,bnt")
     ap.add_argument("--variants", default="", help="mặc định: gt → mọi gl.VARIANTS; gcn/gat/bnc → gl.BASE_SETS")
     ap.add_argument("--outer", type=int, default=5)
     ap.add_argument("--repeats", type=int, default=1)

@@ -236,3 +236,28 @@ class BrainNetCNN(nn.Module):
         x = self.drop(act(self.e2n(x)))                          # B × 64 × N × 1
         x = self.drop(act(self.n2g(x)))                          # B × 256 × 1 × 1
         return self.head(x.flatten(1))
+
+
+class BNT(nn.Module):
+    """Brain Network Transformer (Kan và cs., NeurIPS 2022): node = hàng FC (ở đây: hàng của các ma trận trong bộ
+    đặc trưng + mALFF/ReHo, chiếu về d_model = N như bản gốc), Transformer encoder chuẩn (không bias cạnh, không
+    mã vị trí), OCRead: gán mềm node vào K tâm cụm khởi tạo trực chuẩn, z_k = Σ_i p_ik·h_i → giảm chiều (8) →
+    nối K cụm → MLP. Theo cấu hình mặc định của mã gốc: 2 lớp, 4 head, FFN 1024, K = 10."""
+
+    def __init__(self, node_in, n_classes, d_model=N, heads=4, layers=2, ffn=1024, clusters=10, dropout=0.1):
+        super().__init__()
+        self.inp = nn.Linear(node_in, d_model)
+        self.enc = nn.TransformerEncoder(
+            nn.TransformerEncoderLayer(d_model, heads, ffn, dropout, batch_first=True), layers)
+        c = torch.empty(clusters, d_model)
+        nn.init.orthogonal_(c)
+        self.centers = nn.Parameter(c)
+        self.reduce = nn.Sequential(nn.Linear(d_model, 8), nn.LeakyReLU())
+        self.head = nn.Sequential(nn.Linear(clusters * 8, 256), nn.LeakyReLU(), nn.Linear(256, 32), nn.LeakyReLU(),
+                                  nn.Linear(32, n_classes))
+
+    def forward(self, node):
+        h = self.enc(self.inp(node))                                   # B × N × d
+        p = (h @ self.centers.T).softmax(-1)                           # B × N × K
+        zc = p.transpose(1, 2) @ h                                     # B × K × d
+        return self.head(self.reduce(zc).flatten(1))
