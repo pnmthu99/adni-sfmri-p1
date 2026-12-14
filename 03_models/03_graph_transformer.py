@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Aim 2 – Graph Transformer (edge-biased / deviation-gated, gtlib.py), nested CV dùng chung bộ chia với baseline.
+"""Aim 2 – Graph Transformer (edge-biased / deviation-gated) và baseline graph (GCN, GAT, BrainNetCNN), gtlib.py;
+nested CV dùng chung bộ chia với baseline cổ điển.
 
 Cách dùng:
   source config/model_env.sh && $MODEL_PY 03_models/03_graph_transformer.py --dataset main --out gt_debug \\
-      [--tasks cn_mci,mci_ad,cn_ad,cn_mci_ad] [--variants fc,fc_mind,z_bias,z_gate,z_gate_net] \\
+      [--tasks cn_mci,mci_ad,cn_ad,cn_mci_ad] [--archs gt,gcn,gat,bnc] [--variants ...] [--faithfulness] \\
       [--outer 5 --repeats 1 --seed 0] [--d 64 --layers 3 --heads 4 --dropout 0.2 --lr 1e-3 --epochs 300]
 
 Mỗi outer fold (cvlib.make_splits, cùng seed/outer/min-batch → cùng bộ chia với 02_baselines.py):
@@ -16,8 +17,10 @@ Mỗi outer fold (cvlib.make_splits, cùng seed/outer/min-batch → cùng bộ c
      z_gate_net: NormNet khởi động trước trên CN outer train (NLL), rồi học tiếp cùng lúc (λ·NLL trên CN),
      z vào gate qua detach.
 Đầu ra $WORK/results/aim2/<out>/: predictions.tsv, metrics_fold.tsv, metrics_summary.tsv, splits.tsv,
-config.json, train_log.tsv, maps/r<r>_f<k>_<task>_<biến thể>.npz (gate và attention lớp cuối, trung bình theo
-lớp thật trên subject test, vector cạnh tam giác trên — dùng cho Aim 3).
+config.json, train_log.tsv, faithfulness.tsv (--faithfulness), maps/r<r>_f<k>_<task>_<biến thể>.npz (gate và attention lớp cuối, trung bình theo
+lớp thật trên subject test, kèm |z| trung bình, vector cạnh tam giác trên — dùng cho Aim 3 / 04_gate_eval.py).
+Biến thể: gt → gl.VARIANTS (fc, fc_mind, z_bias, z_gate, z_gate_net); gcn/gat/bnc → gl.BASE_SETS (fc, fc_mind,
+fc_mind_z). Cột `model` trong kết quả = kiến trúc, `set` = biến thể.
 """
 import argparse
 import copy
@@ -97,26 +100,50 @@ class FoldData:
         return out
 
 
-def forward(model, norm, data, idx, variant, record=False):
+def forward(arch, model, norm, data, idx, variant, k_nn=20, record=False, drop=None):
+    """Trả (logits, gate B×N×N hoặc None)."""
+    if arch != "gt":
+        chans = gl.BASE_SETS[variant]
+        if arch == "bnc":
+            return model(torch.stack([data.D[c][idx] for c in chans], 1)), None
+        node = torch.cat([data.node[idx]] + [data.D[c][idx] for c in chans], -1)
+        return model(node, gl.knn_adj(data.D["Y"][idx], k_nn)), None
     use_mind, bias_ch, gsrc = gl.VARIANTS[variant]
     parts = [data.node[idx], data.D["Y"][idx]] + ([data.D["M"][idx]] if use_mind else [])
     ebias = torch.stack([data.D[c][idx] for c in bias_ch], -1)
-    z = None
+    z = zmap(norm, data, idx, gsrc)
+    return model(torch.cat(parts, -1), ebias, z, record, drop)
+
+
+def zmap(norm, data, idx, gsrc):
+    """z dạng ma trận cho gate: Aim 1 cố định ('aim1') hoặc NormNet ('net', đã detach)."""
     if gsrc == "aim1":
-        z = data.D["Z"][idx]
-    elif gsrc == "net":
-        ze = norm.z(data.Ye[idx], data.cov[idx], data.Me[idx]) * data.Ymask[idx]
-        z = data.dense_t(ze)
-    return model(torch.cat(parts, -1), ebias, z, record)
+        return data.D["Z"][idx]
+    if gsrc == "net":
+        return data.dense_t(norm.z(data.Ye[idx], data.cov[idx], data.Me[idx]) * data.Ymask[idx])
+    return None
+
+
+def build_model(arch, variant, ncls, a):
+    if arch == "gt":
+        use_mind, bias_ch, gsrc = gl.VARIANTS[variant]
+        return gl.GraphTransformer(2 + gl.N * (2 if use_mind else 1), len(bias_ch), gsrc is not None, ncls,
+                                   a.d, a.heads, a.layers, a.dropout)
+    chans = gl.BASE_SETS[variant]
+    if arch == "gcn":
+        return gl.DenseGCN(2 + gl.N * len(chans), ncls, a.d, 2, a.dropout)
+    if arch == "gat":
+        return gl.DenseGAT(2 + gl.N * len(chans), ncls, a.d, a.heads, 2, a.dropout)
+    if arch == "bnc":
+        return gl.BrainNetCNN(len(chans), ncls)
+    raise ValueError(arch)
 
 
 # ---------------------------------------------------------------- train một model
-def train_model(variant, data, fit, yfit, va, yva, ncls, cn_train, a, dev, seed):
+def train_model(arch, variant, data, fit, yfit, va, yva, ncls, cn_train, a, dev, seed):
     torch.manual_seed(seed)
-    use_mind, bias_ch, gsrc = gl.VARIANTS[variant]
-    node_in = 2 + gl.N * (2 if use_mind else 1)
-    model = gl.GraphTransformer(node_in, len(bias_ch), gsrc is not None, ncls, a.d, a.heads, a.layers,
-                                a.dropout).to(dev)
+    model = build_model(arch, variant, ncls, a).to(dev)
+    gsrc = gl.VARIANTS[variant][2] if arch == "gt" else None
     norm = None
     params = list(model.parameters())
     cn_t = torch.as_tensor(cn_train, device=dev)
@@ -132,16 +159,14 @@ def train_model(variant, data, fit, yfit, va, yva, ncls, cn_train, a, dev, seed)
         params += list(norm.parameters())
     # gate: lr riêng (mặc định 10× lr) và không weight decay — với lr chung, gate hầu như đứng yên trong vài
     # chục epoch trước khi dừng sớm (gỡ lỗi 2026-12-14: g chỉ trong 0.52–0.54)
-    gate_p = list(model.gate.parameters()) if model.gate is not None else []
+    gate_p = list(model.gate.parameters()) if getattr(model, "gate", None) is not None else []
     gid = {id(p) for p in gate_p}
     groups = [{"params": [p for p in params if id(p) not in gid]}]
     if gate_p:
         groups.append({"params": gate_p, "lr": a.lr * a.gate_lr_mult, "weight_decay": 0.0})
     opt = torch.optim.AdamW(groups, lr=a.lr, weight_decay=a.wd)
-    w = torch.as_tensor(cv.class_weights(yfit), dtype=torch.float32, device=dev)
-    cls_w = torch.zeros(ncls, device=dev)
-    for c in range(ncls):
-        cls_w[c] = w[torch.as_tensor(yfit == c, device=dev)][0]
+    cnt = np.bincount(yfit, minlength=ncls)
+    cls_w = torch.as_tensor(len(yfit) / (ncls * np.maximum(cnt, 1)), dtype=torch.float32, device=dev)
     fit_t, yfit_t = torch.as_tensor(fit, device=dev), torch.as_tensor(yfit, device=dev)
     va_t, yva_t = torch.as_tensor(va, device=dev), torch.as_tensor(yva, device=dev)
     g = torch.Generator(device="cpu").manual_seed(seed)
@@ -153,7 +178,7 @@ def train_model(variant, data, fit, yfit, va, yva, ncls, cn_train, a, dev, seed)
             b = perm[i:i + a.batch_size]
             if len(b) < 2:
                 continue
-            logits, _ = forward(model, norm, data, fit_t[b], variant)
+            logits, _ = forward(arch, model, norm, data, fit_t[b], variant, a.knn)
             loss = F.cross_entropy(logits, yfit_t[b], weight=cls_w)
             if norm is not None:
                 nb = cn_t[torch.randint(len(cn_t), (a.batch_size,), generator=g).to(dev)]
@@ -163,8 +188,7 @@ def train_model(variant, data, fit, yfit, va, yva, ncls, cn_train, a, dev, seed)
             loss.backward()
             opt.step()
         model.eval()
-        with torch.no_grad():
-            vl = F.cross_entropy(predict_logits(model, norm, data, va_t, variant), yva_t, weight=cls_w).item()
+        vl = F.cross_entropy(predict(arch, model, norm, data, va_t, variant, a.knn)[0], yva_t, weight=cls_w).item()
         if vl < best - 1e-4:
             best, best_ep = vl, ep
             best_state = (copy.deepcopy(model.state_dict()),
@@ -179,19 +203,57 @@ def train_model(variant, data, fit, yfit, va, yva, ncls, cn_train, a, dev, seed)
 
 
 @torch.no_grad()
-def predict_logits(model, norm, data, idx, variant, record=False, bs=64):
+def predict(arch, model, norm, data, idx, variant, k_nn=20, record=False, drop=None, bs=64):
+    """Trả (logits, gate, attention); gate/attention (trung bình head, và lớp cho attention) chỉ khi record và
+    arch = gt."""
     outs, gates, attns = [], [], []
     for i in range(0, len(idx), bs):
-        lo, gm = forward(model, norm, data, idx[i:i + bs], variant, record)
+        lo, gm = forward(arch, model, norm, data, idx[i:i + bs], variant, k_nn, record,
+                         None if drop is None else drop[i:i + bs])
         outs.append(lo)
-        if record:
-            attns.append(model.layers[-1].last_attn)
+        if record and arch == "gt":
+            attns.append(model.attn_mean())
             if gm is not None:
                 gates.append(gm)
-    lo = torch.cat(outs)
-    if record:
-        return lo, (torch.cat(gates) if gates else None), torch.cat(attns)
-    return lo
+    return (torch.cat(outs), torch.cat(gates) if gates else None, torch.cat(attns) if attns else None)
+
+
+# ---------------------------------------------------------------- phép thử xóa cạnh (faithfulness)
+FRACS = [0.01, 0.05, 0.10, 0.20]
+
+
+def topk_drop(imp, frac, data):
+    """imp: n × N × N độ quan trọng → mặt nạ bool n × N × N bỏ top frac cạnh (tam giác trên, đối xứng)."""
+    imp = 0.5 * (imp + imp.transpose(1, 2))
+    v = imp[:, data.iu[0], data.iu[1]]
+    k = max(1, int(round(frac * v.shape[1])))
+    m = torch.zeros_like(v).scatter_(1, v.topk(k, 1).indices, 1.0)
+    return data.dense_t(m) > 0
+
+
+def faithfulness(model, norm, data, te_t, yte, classes, variant, gates, attn, zabs, seed):
+    """Bỏ top-k% cặp node khỏi attention (mọi lớp, mọi head) theo từng nguồn độ quan trọng, đo lại hiệu năng.
+    Nguồn: gate (nếu có), attention, |z| Aim 1/NormNet, ngẫu nhiên. Nguồn nào làm hiệu năng tụt mạnh nhất ở
+    cùng k thì chỉ đúng cạnh mô hình thật sự dùng."""
+    idx = torch.as_tensor(te_t, device=te_t.device if torch.is_tensor(te_t) else "cuda")
+    base = predict("gt", model, norm, data, idx, variant)[0].softmax(-1).cpu().numpy()
+    p_true0 = base[np.arange(len(yte)), yte]
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    srcs = {"attn": attn, "zabs": zabs, "random": torch.rand(attn.shape, generator=gen).to(attn.device)}
+    if gates is not None:
+        srcs["gate"] = gates
+    rows = []
+    for frac in FRACS:
+        for name, imp in srcs.items():
+            prob = predict("gt", model, norm, data, idx, variant, drop=topk_drop(imp, frac, data))[0]
+            prob = prob.softmax(-1).cpu().numpy()
+            m = cv.metrics(yte, prob, classes)
+            rows.append({"source": name, "frac": frac, "balanced_accuracy": m["balanced_accuracy"],
+                         "auc": m["auc"], "p_true_drop": float((p_true0 - prob[np.arange(len(yte)), yte]).mean())})
+    m0 = cv.metrics(yte, base, classes)
+    rows.append({"source": "none", "frac": 0.0, "balanced_accuracy": m0["balanced_accuracy"], "auc": m0["auc"],
+                 "p_true_drop": 0.0})
+    return rows
 
 
 # ---------------------------------------------------------------- main
@@ -200,7 +262,8 @@ def main():
     ap.add_argument("--dataset", default="main")
     ap.add_argument("--out", default="gt_debug")
     ap.add_argument("--tasks", default=",".join(cv.TASKS))
-    ap.add_argument("--variants", default=",".join(gl.VARIANTS))
+    ap.add_argument("--archs", default="gt", help="gt,gcn,gat,bnc")
+    ap.add_argument("--variants", default="", help="mặc định: gt → mọi gl.VARIANTS; gcn/gat/bnc → gl.BASE_SETS")
     ap.add_argument("--outer", type=int, default=5)
     ap.add_argument("--repeats", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
@@ -216,14 +279,21 @@ def main():
     ap.add_argument("--patience", type=int, default=30)
     ap.add_argument("--min-epochs", type=int, default=20)
     ap.add_argument("--val-frac", type=float, default=0.15)
+    ap.add_argument("--knn", type=int, default=20, help="số láng giềng FC mỗi node cho GCN/GAT")
     ap.add_argument("--gate-lr-mult", type=float, default=10.0)
     ap.add_argument("--norm-warmup", type=int, default=300)
     ap.add_argument("--norm-lambda", type=float, default=1.0)
     ap.add_argument("--norm-l2", type=float, default=1e-2)
+    ap.add_argument("--faithfulness", action="store_true", help="phép thử xóa cạnh cho gt (faithfulness.tsv)")
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--max-folds", type=int, default=0, help="chỉ chạy N fold đầu (gỡ lỗi)")
     a = ap.parse_args()
-    tasks, variants = a.tasks.split(","), a.variants.split(",")
+    tasks, archs = a.tasks.split(","), a.archs.split(",")
+    runs = [(ar, v) for ar in archs
+            for v in (a.variants.split(",") if a.variants else (gl.VARIANTS if ar == "gt" else gl.BASE_SETS))]
+    for ar, v in runs:
+        if v not in (gl.VARIANTS if ar == "gt" else gl.BASE_SETS):
+            sys.exit(f"Biến thể {v} không hợp lệ cho {ar}")
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     out = WORK / "results/aim2" / a.out
     (out / "maps").mkdir(parents=True, exist_ok=True)
@@ -245,9 +315,9 @@ def main():
                                                  "batch_map": bmap, "cache": str(cache)}, indent=2, default=str))
     g = s.group.to_numpy()
     print(f"{len(s)} subject {s.group.value_counts().to_dict()}; {len(splits)} outer fold; device {dev}; "
-          f"variants {variants}", flush=True)
+          f"runs {runs}", flush=True)
 
-    preds, rows, logs = [], [], []
+    preds, rows, logs, faith = [], [], [], []
     for si, (r, k, tr, te) in enumerate(splits):
         if a.max_folds and si >= a.max_folds:
             break
@@ -267,42 +337,53 @@ def main():
             yte = np.array([classes.index(v) for v in g[te_t]])
             fit, va, yfit, yva = train_test_split(tr_t, ytr, test_size=a.val_frac, stratify=ytr,
                                                   random_state=a.seed + 100 * r + k)
-            for variant in variants:
+            te_d = torch.as_tensor(te_t, device=dev)
+            for arch, variant in runs:
                 t1 = time.time()
-                model, norm, info = train_model(variant, data, fit, yfit, va, yva, len(classes), train_cn, a,
-                                                dev, seed=a.seed + 1000 * r + k)
-                lo, gates, attn = predict_logits(model, norm, data, torch.as_tensor(te_t, device=dev), variant,
-                                                 record=True)
+                model, norm, info = train_model(arch, variant, data, fit, yfit, va, yva, len(classes), train_cn,
+                                                a, dev, seed=a.seed + 1000 * r + k)
+                lo, gates, attn = predict(arch, model, norm, data, te_d, variant, a.knn, record=True)
                 prob = lo.softmax(-1).cpu().numpy()
                 m = cv.metrics(yte, prob, classes)
-                rows.append({"repeat": r, "fold": k, "task": task, "set": variant, "model": "gt",
+                rows.append({"repeat": r, "fold": k, "task": task, "set": variant, "model": arch,
                              "best": json.dumps(info), "seconds": round(time.time() - t1, 1), **m})
-                logs.append({"repeat": r, "fold": k, "task": task, "variant": variant, **info})
+                logs.append({"repeat": r, "fold": k, "task": task, "model": arch, "variant": variant, **info})
                 for i, idx in enumerate(te_t):
                     preds.append({"participant_id": s.participant_id[idx], "repeat": r, "fold": k, "task": task,
-                                  "set": variant, "model": "gt", "y": int(yte[i]),
+                                  "set": variant, "model": arch, "y": int(yte[i]),
                                   **{f"score_{c}": float(prob[i, j]) for j, c in enumerate(classes)}})
-                maps = {}
-                for j, c in enumerate(classes):
-                    sel = torch.as_tensor(yte == j, device=dev)
-                    if sel.any():
-                        maps[f"attn_{c}"] = attn[sel].mean(0).cpu().numpy()[gl.IU]
-                        if gates is not None:
-                            maps[f"gate_{c}"] = gates[sel].mean(0).cpu().numpy()[gl.IU]
-                np.savez_compressed(out / "maps" / f"r{r}_f{k}_{task}_{variant}.npz", **maps)
-                print(f"  {task:9s} {variant:10s} bacc {m['balanced_accuracy']:.3f} auc {m['auc']:.3f} "
+                if arch == "gt":
+                    # |z| dùng để so khớp với gate (Aim 3): z của chính biến thể (NormNet nếu net), còn lại Aim 1
+                    gsrc = gl.VARIANTS[variant][2]
+                    zabs = zmap(norm, data, te_d, "net" if gsrc == "net" else "aim1").abs()
+                    maps = {}
+                    for j, c in enumerate(classes):
+                        sel = torch.as_tensor(yte == j, device=dev)
+                        if sel.any():
+                            maps[f"attn_{c}"] = attn[sel].mean(0).cpu().numpy()[gl.IU]
+                            maps[f"zabs_{c}"] = zabs[sel].mean(0).cpu().numpy()[gl.IU]
+                            if gates is not None:
+                                maps[f"gate_{c}"] = gates[sel].mean(0).cpu().numpy()[gl.IU]
+                    np.savez_compressed(out / "maps" / f"r{r}_f{k}_{task}_{variant}.npz", **maps)
+                    if a.faithfulness:
+                        for fr in faithfulness(model, norm, data, te_d, yte, classes, variant, gates, attn, zabs,
+                                               seed=a.seed + 1000 * r + k):
+                            faith.append({"repeat": r, "fold": k, "task": task, "set": variant, **fr})
+                print(f"  {task:9s} {arch:3s} {variant:10s} bacc {m['balanced_accuracy']:.3f} auc {m['auc']:.3f} "
                       f"(ep {info['best_epoch']}/{info['epochs_run']}, {time.time() - t1:.0f} s)", flush=True)
                 del model, norm
             torch.cuda.empty_cache()
         pd.DataFrame(rows).to_csv(out / "metrics_fold.tsv", sep="\t", index=False, float_format="%.4f")
         pd.DataFrame(preds).to_csv(out / "predictions.tsv", sep="\t", index=False, float_format="%.5g")
         pd.DataFrame(logs).to_csv(out / "train_log.tsv", sep="\t", index=False, float_format="%.4f")
+        if faith:
+            pd.DataFrame(faith).to_csv(out / "faithfulness.tsv", sep="\t", index=False, float_format="%.4f")
         del data
 
     sm = cv.summarize(rows, preds)
     sm.to_csv(out / "metrics_summary.tsv", sep="\t", index=False, float_format="%.4f")
     with pd.option_context("display.width", 200, "display.max_columns", 20):
-        print(sm[["task", "set", "balanced_accuracy_mean", "balanced_accuracy_sd", "auc_mean"]]
+        print(sm[["task", "model", "set", "balanced_accuracy_mean", "balanced_accuracy_sd", "auc_mean"]]
               .round(3).to_string(index=False))
     print(f"→ {out} ({time.time() - t0:.0f} s)")
 

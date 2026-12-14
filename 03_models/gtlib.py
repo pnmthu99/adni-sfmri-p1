@@ -75,7 +75,7 @@ class Layer(nn.Module):
         self.drop, self.adrop = nn.Dropout(dropout), nn.Dropout(attn_dropout)
         self.last_attn = None
 
-    def forward(self, x, bias=None, loggate=None, record=False):
+    def forward(self, x, bias=None, loggate=None, record=False, drop=None):
         B = x.shape[0]
         q, k, v = self.qkv(self.ln1(x)).view(B, N, 3, self.h, self.dh).permute(2, 0, 3, 1, 4)
         s = q @ k.transpose(-1, -2) / math.sqrt(self.dh)
@@ -83,6 +83,8 @@ class Layer(nn.Module):
             s = s + bias
         if loggate is not None:
             s = s + loggate
+        if drop is not None:                              # phép thử xóa cạnh (faithfulness): True = bỏ cặp (i, j)
+            s = s.masked_fill(drop[:, None], float("-inf"))
         a = s.softmax(-1)
         if record:
             self.last_attn = a.mean(1).detach()          # B × N × N, trung bình head
@@ -104,7 +106,7 @@ class GraphTransformer(nn.Module):
         self.ln = nn.LayerNorm(d)
         self.head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Dropout(dropout), nn.Linear(d, n_classes))
 
-    def forward(self, node, ebias=None, z=None, record=False):
+    def forward(self, node, ebias=None, z=None, record=False, drop=None):
         x = self.inp(node) + self.pos
         b = self.bias(ebias) if self.bias is not None else None
         lg = None
@@ -112,9 +114,13 @@ class GraphTransformer(nn.Module):
             z = z.clamp(-6, 6)
             lg = F.logsigmoid(self.gate(torch.stack([z, z.abs()], -1)))
         for layer in self.layers:
-            x = layer(x, b, lg, record)
+            x = layer(x, b, lg, record, drop)
         out = self.head(self.ln(x).mean(1))
         return out, (lg.exp().mean(1).detach() if (record and lg is not None) else None)
+
+    def attn_mean(self):
+        """Attention trung bình head và lớp của lần forward record=True gần nhất (B × N × N)."""
+        return torch.stack([layer.last_attn for layer in self.layers]).mean(0)
 
 
 class NormNet(nn.Module):
@@ -148,3 +154,85 @@ class NormNet(nn.Module):
     def z(self, y, cov, m):
         mu, ls = self(cov, m)
         return (y - mu) / ls.exp()
+
+
+# ---------------------------------------------------------------- baseline graph cổ điển
+# Bộ đặc trưng (giống baseline LR/SVM): fc | fc_mind | fc_mind_z. GCN/GAT: node = [mALFF, ReHo, hàng của từng
+# ma trận trong bộ], đồ thị = k láng giềng FC mạnh nhất mỗi node (đối xứng hóa, nhị phân). BrainNetCNN: các ma
+# trận trong bộ là kênh ảnh N × N (Kawahara 2017: E2E → E2N → N2G).
+BASE_SETS = {"fc": ["Y"], "fc_mind": ["Y", "M"], "fc_mind_z": ["Y", "M", "Z"]}
+
+
+def knn_adj(fc, k=20):
+    """fc: B × N × N → kề nhị phân đối xứng (k cạnh FC lớn nhất mỗi node) + vòng tự thân."""
+    f = fc.clone()
+    f.diagonal(dim1=1, dim2=2).fill_(float("-inf"))
+    idx = f.topk(k, -1).indices
+    A = torch.zeros_like(fc).scatter_(-1, idx, 1.0)
+    A = ((A + A.transpose(1, 2)) > 0).float()
+    return A + torch.eye(N, device=fc.device)
+
+
+class DenseGCN(nn.Module):
+    def __init__(self, node_in, n_classes, d=64, layers=2, dropout=0.3):
+        super().__init__()
+        self.inp = nn.Sequential(nn.Dropout(dropout), nn.Linear(node_in, d))
+        self.lins = nn.ModuleList([nn.Linear(d, d) for _ in range(layers)])
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Dropout(dropout), nn.Linear(d, n_classes))
+
+    def forward(self, node, A):
+        dinv = A.sum(-1).clamp(min=1).rsqrt()
+        An = dinv[:, :, None] * A * dinv[:, None, :]
+        x = self.inp(node)
+        for lin in self.lins:
+            x = x + self.drop(F.gelu(An @ lin(x)))
+        return self.head(x.mean(1))
+
+
+class DenseGAT(nn.Module):
+    def __init__(self, node_in, n_classes, d=64, heads=4, layers=2, dropout=0.3):
+        super().__init__()
+        self.h, self.dh = heads, d // heads
+        self.inp = nn.Sequential(nn.Dropout(dropout), nn.Linear(node_in, d))
+        self.W = nn.ModuleList([nn.Linear(d, d, bias=False) for _ in range(layers)])
+        self.a_src = nn.ParameterList([nn.Parameter(0.1 * torch.randn(heads, self.dh)) for _ in range(layers)])
+        self.a_dst = nn.ParameterList([nn.Parameter(0.1 * torch.randn(heads, self.dh)) for _ in range(layers)])
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Dropout(dropout), nn.Linear(d, n_classes))
+
+    def forward(self, node, A):
+        B = node.shape[0]
+        x = self.inp(node)
+        for W, asrc, adst in zip(self.W, self.a_src, self.a_dst):
+            h = W(x).view(B, N, self.h, self.dh)
+            e = (h * asrc).sum(-1).transpose(1, 2)[..., :, None] + (h * adst).sum(-1).transpose(1, 2)[..., None, :]
+            e = F.leaky_relu(e, 0.2).masked_fill(A[:, None] == 0, float("-inf"))
+            att = self.drop(e.softmax(-1))                          # B × H × N × N
+            o = (att @ h.transpose(1, 2)).transpose(1, 2).reshape(B, N, -1)
+            x = x + self.drop(F.elu(o))
+        return self.head(x.mean(1))
+
+
+class BrainNetCNN(nn.Module):
+    def __init__(self, c_in, n_classes, dropout=0.5):
+        super().__init__()
+        self.e2e1 = nn.ModuleList([nn.Conv2d(c_in, 32, (1, N)), nn.Conv2d(c_in, 32, (N, 1))])
+        self.e2e2 = nn.ModuleList([nn.Conv2d(32, 32, (1, N)), nn.Conv2d(32, 32, (N, 1))])
+        self.e2n = nn.Conv2d(32, 64, (1, N))
+        self.n2g = nn.Conv2d(64, 256, (N, 1))
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Sequential(nn.Linear(256, 128), nn.LeakyReLU(0.33), nn.Dropout(dropout),
+                                  nn.Linear(128, n_classes))
+
+    @staticmethod
+    def _e2e(convs, x):
+        return convs[0](x) + convs[1](x)                         # B×F×N×1 + B×F×1×N → B×F×N×N
+
+    def forward(self, x):                                        # x: B × C × N × N
+        act = lambda t: F.leaky_relu(t, 0.33)  # noqa: E731
+        x = act(self._e2e(self.e2e1, x))
+        x = act(self._e2e(self.e2e2, x))
+        x = self.drop(act(self.e2n(x)))                          # B × 64 × N × 1
+        x = self.drop(act(self.n2g(x)))                          # B × 256 × 1 × 1
+        return self.head(x.flatten(1))
