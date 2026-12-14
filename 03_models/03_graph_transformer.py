@@ -17,7 +17,7 @@ Mỗi outer fold (cvlib.make_splits, cùng seed/outer/min-batch → cùng bộ c
      z_gate_net: NormNet khởi động trước trên CN outer train (NLL), rồi học tiếp cùng lúc (λ·NLL trên CN),
      z vào gate qua detach.
 Đầu ra $WORK/results/aim2/<out>/: predictions.tsv, metrics_fold.tsv, metrics_summary.tsv, splits.tsv,
-config.json, train_log.tsv, faithfulness.tsv (--faithfulness), maps/r<r>_f<k>_<task>_<biến thể>.npz (gate và attention lớp cuối, trung bình theo
+config.json, train_log.tsv, tuning.tsv (--tune: điểm inner CV mỗi cấu hình), faithfulness.tsv (--faithfulness), maps/r<r>_f<k>_<task>_<biến thể>.npz (gate và attention lớp cuối, trung bình theo
 lớp thật trên subject test, kèm |z| trung bình, vector cạnh tam giác trên — dùng cho Aim 3 / 04_gate_eval.py).
 Biến thể: gt → gl.VARIANTS (fc, fc_mind, z_bias, z_gate, z_gate_net); gcn/gat/bnc/bnt → gl.BASE_SETS (fc, fc_mind,
 fc_mind_z). Cột `model` trong kết quả = kiến trúc, `set` = biến thể.
@@ -25,6 +25,7 @@ fc_mind_z). Cột `model` trong kết quả = kiến trúc, `set` = biến thể
 import argparse
 import copy
 import hashlib
+import itertools
 import json
 import os
 import sys
@@ -35,7 +36,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 
 sys.path.insert(0, str(Path(__file__).parent))
 import cvlib as cv  # noqa: E402
@@ -137,10 +138,58 @@ def build_model(arch, variant, ncls, a):
     if arch == "gat":
         return gl.DenseGAT(2 + gl.N * len(chans), ncls, a.d, a.heads, 2, a.dropout)
     if arch == "bnc":
-        return gl.BrainNetCNN(len(chans), ncls)
+        return gl.BrainNetCNN(len(chans), ncls, dropout=a.dropout)
     if arch == "bnt":
-        return gl.BNT(2 + gl.N * len(chans), ncls)
+        return gl.BNT(2 + gl.N * len(chans), ncls, dropout=a.dropout)
     raise ValueError(arch)
+
+
+# ---------------------------------------------------------------- hyperparameter
+# Mặc định riêng từng kiến trúc (ghi đè tham số dòng lệnh chung): BNT theo mã gốc (lr 1e-4, dropout 0.1),
+# BrainNetCNN theo bài gốc (dropout 0.5).
+ARCH_DEFAULTS = {"bnt": {"lr": 1e-4, "dropout": 0.1}, "bnc": {"dropout": 0.5}}
+# Lưới chỉnh trong inner CV (--tune). Nhỏ có chủ ý: chi phí = số cấu hình × inner fold × mỗi model.
+GRIDS = {
+    "gt":  {"d": [32, 64], "dropout": [0.2, 0.4], "lr": [3e-4, 1e-3]},
+    "gcn": {"d": [32, 64], "dropout": [0.3, 0.5], "lr": [3e-4, 1e-3]},
+    "gat": {"d": [32, 64], "dropout": [0.3, 0.5], "lr": [3e-4, 1e-3]},
+    "bnt": {"dropout": [0.1, 0.3], "lr": [1e-4, 3e-4]},
+    "bnc": {"dropout": [0.3, 0.5], "lr": [1e-4, 1e-3]},
+}
+
+
+def arch_args(a, arch, cfg=None):
+    return argparse.Namespace(**{**vars(a), **ARCH_DEFAULTS.get(arch, {}), **(cfg or {})})
+
+
+def grid_configs(arch, override=None):
+    g = override or GRIDS[arch]
+    keys = sorted(g)
+    return [dict(zip(keys, vals)) for vals in itertools.product(*(g[k] for k in keys))]
+
+
+def tune(arch, variant, data, tr_t, ytr, ncls, train_cn, a, dev, seed, grid=None):
+    """Chọn cấu hình bằng inner CV (StratifiedKFold a.inner) trong outer train của task: mỗi inner fold tách tiếp
+    a.val_frac làm validation dừng sớm, chấm trên inner test; chọn balanced accuracy trung bình cao nhất (hòa →
+    loss CE thấp hơn). Đặc trưng normative/ComBat là của outer fold (học trên CN outer train, CN nhận z
+    out-of-fold) — chỉ ảnh hưởng việc chọn cấu hình, không chạm outer test."""
+    inner = list(StratifiedKFold(a.inner, shuffle=True, random_state=seed).split(tr_t, ytr))
+    res = []
+    for cfg in grid_configs(arch, grid):
+        ac = arch_args(a, arch, cfg)
+        bacc, loss = [], []
+        for ii, (itr, ite) in enumerate(inner):
+            fit, va, yfit, yva = train_test_split(tr_t[itr], ytr[itr], test_size=a.val_frac, stratify=ytr[itr],
+                                                  random_state=seed + ii)
+            model, norm, _ = train_model(arch, variant, data, fit, yfit, va, yva, ncls, train_cn, ac, dev, seed + ii)
+            lo = predict(arch, model, norm, data, torch.as_tensor(tr_t[ite], device=dev), variant, ac.knn)[0]
+            loss.append(F.cross_entropy(lo, torch.as_tensor(ytr[ite], device=dev)).item())
+            bacc.append(cv.metrics(ytr[ite], lo.softmax(-1).cpu().numpy(), list(range(ncls)))["balanced_accuracy"])
+            del model, norm
+        res.append({**cfg, "inner_bacc": float(np.mean(bacc)), "inner_bacc_sd": float(np.std(bacc)),
+                    "inner_loss": float(np.mean(loss))})
+    best = max(res, key=lambda d: (round(d["inner_bacc"], 4), -d["inner_loss"]))
+    return {k: best[k] for k in grid_configs(arch, grid)[0]}, res
 
 
 # ---------------------------------------------------------------- train một model
@@ -288,6 +337,9 @@ def main():
     ap.add_argument("--norm-warmup", type=int, default=300)
     ap.add_argument("--norm-lambda", type=float, default=1.0)
     ap.add_argument("--norm-l2", type=float, default=1e-2)
+    ap.add_argument("--tune", action="store_true", help="chọn hyperparameter bằng inner CV (lưới GRIDS)")
+    ap.add_argument("--inner", type=int, default=3)
+    ap.add_argument("--grid", default="", help='JSON ghi đè lưới, ví dụ {"gt": {"d": [64], "lr": [1e-3]}}')
     ap.add_argument("--faithfulness", action="store_true", help="phép thử xóa cạnh cho gt (faithfulness.tsv)")
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--max-folds", type=int, default=0, help="chỉ chạy N fold đầu (gỡ lỗi)")
@@ -321,7 +373,8 @@ def main():
     print(f"{len(s)} subject {s.group.value_counts().to_dict()}; {len(splits)} outer fold; device {dev}; "
           f"runs {runs}", flush=True)
 
-    preds, rows, logs, faith = [], [], [], []
+    preds, rows, logs, faith, tuning = [], [], [], [], []
+    grid_override = json.loads(a.grid) if a.grid else {}
     for si, (r, k, tr, te) in enumerate(splits):
         if a.max_folds and si >= a.max_folds:
             break
@@ -344,9 +397,18 @@ def main():
             te_d = torch.as_tensor(te_t, device=dev)
             for arch, variant in runs:
                 t1 = time.time()
+                sd = a.seed + 1000 * r + k
+                cfg = {}
+                if a.tune:
+                    cfg, res = tune(arch, variant, data, tr_t, ytr, len(classes), train_cn, a, dev, sd,
+                                    grid=grid_override.get(arch))
+                    tuning += [{"repeat": r, "fold": k, "task": task, "model": arch, "set": variant, **x}
+                               for x in res]
+                ac = arch_args(a, arch, cfg)
                 model, norm, info = train_model(arch, variant, data, fit, yfit, va, yva, len(classes), train_cn,
-                                                a, dev, seed=a.seed + 1000 * r + k)
-                lo, gates, attn = predict(arch, model, norm, data, te_d, variant, a.knn, record=True)
+                                                ac, dev, seed=sd)
+                info = {**info, **cfg}
+                lo, gates, attn = predict(arch, model, norm, data, te_d, variant, ac.knn, record=True)
                 prob = lo.softmax(-1).cpu().numpy()
                 m = cv.metrics(yte, prob, classes)
                 rows.append({"repeat": r, "fold": k, "task": task, "set": variant, "model": arch,
@@ -380,6 +442,8 @@ def main():
         pd.DataFrame(rows).to_csv(out / "metrics_fold.tsv", sep="\t", index=False, float_format="%.4f")
         pd.DataFrame(preds).to_csv(out / "predictions.tsv", sep="\t", index=False, float_format="%.5g")
         pd.DataFrame(logs).to_csv(out / "train_log.tsv", sep="\t", index=False, float_format="%.4f")
+        if tuning:
+            pd.DataFrame(tuning).to_csv(out / "tuning.tsv", sep="\t", index=False, float_format="%.4f")
         if faith:
             pd.DataFrame(faith).to_csv(out / "faithfulness.tsv", sep="\t", index=False, float_format="%.4f")
         del data
